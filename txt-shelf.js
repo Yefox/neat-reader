@@ -1,27 +1,28 @@
 (function () {
   'use strict';
 
+  // 通过原应用自带的 .change-book-file 输入框添加图书，
+  // 复用它内置的 EPUB(Readium) / TXT / PDF / MOBI 解析、封面生成和 IndexedDB 存储能力。
   var CONFIG = {
     dir: 'Book',
     manifest: 'Book/index.json',
     repo: 'Yefox/neat-reader',
     branch: 'main',
-    apiCacheMs: 30 * 60 * 1000
+    apiCacheMs: 30 * 60 * 1000,
+    maxSizeMB: 30
   };
 
   var KEY = {
-    font: 'txtShelf:fontSize',
-    line: 'txtShelf:lineHeight',
-    dark: 'txtShelf:dark',
-    api: 'txtShelf:apiList',
-    progress: 'txtShelf:progress:'
+    added: 'bookShelf:added:v1',
+    api: 'bookShelf:apiList'
   };
+
+  var SUPPORTED = /\.(epub|pdf|txt|mobi|azw|azw3)$/i;
 
   var state = {
     files: [],
-    active: null,
-    chapters: [],
-    view: 'list'
+    added: {},
+    importing: false
   };
 
   function store(key, value) {
@@ -50,7 +51,7 @@
       if (typeof item === 'string') return { name: item };
       return { name: item.name || item.file || item.path || '' };
     }).filter(function (item) {
-      return item.name && /\.txt$/i.test(item.name);
+      return item.name && SUPPORTED.test(item.name);
     });
   }
 
@@ -67,31 +68,6 @@
     });
   }
 
-  async function decodeTxt(url) {
-    var res = await fetch(url, { cache: 'no-store' });
-    if (!res.ok) throw new Error('读取失败 HTTP ' + res.status);
-    var buf = await res.arrayBuffer();
-    var bytes = new Uint8Array(buf);
-    if (bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
-      return new TextDecoder('utf-8').decode(buf.slice(3));
-    }
-    if (bytes[0] === 0xFF && bytes[1] === 0xFE) {
-      return new TextDecoder('utf-16le').decode(buf.slice(2));
-    }
-    if (bytes[0] === 0xFE && bytes[1] === 0xFF) {
-      return new TextDecoder('utf-16be').decode(buf.slice(2));
-    }
-    try {
-      return new TextDecoder('utf-8', { fatal: true }).decode(buf);
-    } catch (e) {
-      try {
-        return new TextDecoder('gbk').decode(buf);
-      } catch (e2) {
-        return new TextDecoder('utf-8').decode(buf);
-      }
-    }
-  }
-
   async function loadFromGithub(force) {
     if (!/(^|\.)github\.io$/i.test(location.hostname)) return [];
     if (!force) {
@@ -105,9 +81,9 @@
       if (!res.ok) return [];
       var data = await res.json();
       var files = (Array.isArray(data) ? data : []).filter(function (item) {
-        return item.type === 'file' && /\.txt$/i.test(item.name);
+        return item.type === 'file' && SUPPORTED.test(item.name);
       }).map(function (item) {
-        return { name: item.name };
+        return { name: item.name, size: item.size };
       });
       store(KEY.api, { time: Date.now(), files: files });
       return files;
@@ -116,41 +92,132 @@
     }
   }
 
-  function findChapters(text) {
-    var lines = text.split('\n');
-    var offset = 0;
-    var out = [];
-    var pattern = /^\s*第[零〇一二三四五六七八九十百千万两\d]+[章节回卷部篇]/;
-    for (var i = 0; i < lines.length && out.length < 400; i++) {
-      var line = lines[i].trim();
-      if (line && line.length <= 60 && pattern.test(line)) {
-        out.push({ title: line, offset: offset + lines[i].indexOf(line.charAt(0)) });
-      }
-      offset += lines[i].length + 1;
+  async function loadFiles(force) {
+    var fromManifest = [];
+    try {
+      var res = await fetch(CONFIG.manifest + '?t=' + Date.now(), { cache: 'no-store' });
+      if (res.ok) fromManifest = normalizeManifest(await res.json());
+    } catch (e) {}
+    var fromGithub = await loadFromGithub(force);
+    state.files = mergeFiles(fromManifest, fromGithub);
+    renderList();
+  }
+
+  function guessMime(name) {
+    var ext = name.split('.').pop().toLowerCase();
+    if (ext === 'epub') return 'application/epub+zip';
+    if (ext === 'pdf') return 'application/pdf';
+    if (ext === 'txt') return 'text/plain';
+    if (ext === 'mobi') return 'application/x-mobipocket-ebook';
+    if (ext === 'azw' || ext === 'azw3') return 'application/vnd.amazon.ebook';
+    return 'application/octet-stream';
+  }
+
+  // 把 URL 指向的文件转成浏览器原生 File 对象，供原应用直接读取
+  async function fetchAsFile(name) {
+    var url = CONFIG.dir + '/' + tidy(name);
+    var res = await fetch(url, { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    var blob = await res.blob();
+    return new File([blob], name, { type: guessMime(name) });
+  }
+
+  // 把 File 注入原应用隐藏的 input，并触发 React 能识别的 change 事件
+  function feedToApp(file) {
+    var input = document.querySelector('input.change-book-file');
+    if (!input) throw new Error('未找到原应用的添加图书入口');
+    var dt = new DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    var event = new Event('change', { bubbles: true });
+    input.dispatchEvent(event);
+  }
+
+  function wait(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function markAdded(name) {
+    state.added[name] = Date.now();
+    store(KEY.added, state.added);
+  }
+
+  function log(msg) {
+    var line = make('div', 'ts-log-line', msg);
+    logEl.appendChild(line);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  async function importOne(item) {
+    log('读取 ' + item.name + ' …');
+    var file = await fetchAsFile(item.name);
+    if (file.size > CONFIG.maxSizeMB * 1024 * 1024) {
+      throw new Error('文件超过 ' + CONFIG.maxSizeMB + 'MB，原应用拒绝添加');
     }
-    return out;
+    feedToApp(file);
+    markAdded(item.name);
+    log('✓ 已交给原应用处理：' + item.name + '（' + (file.size / 1024).toFixed(0) + ' KB）');
   }
 
-  function applyPrefs() {
-    var fs = store(KEY.font) || 18;
-    var lh = store(KEY.line) || 1.9;
-    var dark = store(KEY.dark) || false;
-    root.style.setProperty('--ts-font-size', fs + 'px');
-    root.style.setProperty('--ts-line-height', lh);
-    if (dark) root.classList.add('ts-dark');
-    else root.classList.remove('ts-dark');
-    themeBtn.textContent = dark ? '日间' : '夜间';
+  async function importAll(force) {
+    if (state.importing) return;
+    var targets = state.files.filter(function (f) {
+      return force || !state.added[f.name];
+    });
+    if (!targets.length) {
+      log('没有需要导入的文件（都已导入过，或列表为空）。');
+      return;
+    }
+    state.importing = true;
+    importBtn.disabled = true;
+    log('开始导入，共 ' + targets.length + ' 本…');
+    var ok = 0;
+    var failed = 0;
+    for (var i = 0; i < targets.length; i++) {
+      try {
+        await importOne(targets[i]);
+        ok++;
+        await wait(600);
+      } catch (e) {
+        failed++;
+        log('✗ ' + targets[i].name + ' 失败：' + e.message);
+      }
+    }
+    log('完成：成功 ' + ok + ' 本，失败 ' + failed + ' 本。请到原书架查看。');
+    state.importing = false;
+    importBtn.disabled = false;
+    renderList();
   }
 
-  var root, fab, overlay, listEl, chapterEl, contentEl, readerEl;
-  var titleEl, tipsEl, themeBtn, chapterWrap;
+  var root, fab, overlay, listEl, logEl, importBtn, statusEl;
+
+  function renderList() {
+    listEl.textContent = '';
+    if (!state.files.length) {
+      listEl.appendChild(make('div', 'ts-empty',
+        '没有找到可添加的图书。请把 epub / txt 文件放入 Book 文件夹，并在 Book/index.json 中列出文件名。'));
+      return;
+    }
+    state.files.forEach(function (file) {
+      var row = make('div', 'ts-file-row');
+      var name = make('span', 'ts-file-name', file.name);
+      row.appendChild(name);
+      var badge = state.added[file.name]
+        ? make('span', 'ts-badge ts-badge-done', '已导入')
+        : make('span', 'ts-badge', '未导入');
+      row.appendChild(badge);
+      listEl.appendChild(row);
+    });
+  }
 
   function buildUI() {
+    state.added = store(KEY.added) || {};
+
     root = make('div', 'ts-root');
 
-    fab = make('button', 'ts-fab', 'TXT 书架');
+    fab = make('button', 'ts-fab', 'Book 书架');
     fab.type = 'button';
-    fab.title = '打开 Book 文件夹中的 TXT 图书';
+    fab.title = '把 Book 文件夹中的 epub / txt 添加到原应用书架';
     root.appendChild(fab);
 
     overlay = make('div', 'ts-overlay');
@@ -159,9 +226,7 @@
     var panel = make('div', 'ts-panel');
 
     var bar = make('header', 'ts-bar');
-    titleEl = make('div', 'ts-bar-title', 'TXT 书架');
-    bar.appendChild(titleEl);
-
+    bar.appendChild(make('div', 'ts-bar-title', 'Book 书架 · 导入到原应用'));
     var tools = make('div', 'ts-tools');
     function tool(label, action, title) {
       var btn = make('button', 'ts-tool', label);
@@ -171,39 +236,36 @@
       tools.appendChild(btn);
       return btn;
     }
-    tool('书架', 'back', '返回文件列表');
-    tool('A−', 'smaller', '缩小字号');
-    tool('A＋', 'bigger', '放大字号');
-    themeBtn = tool('夜间', 'theme', '切换明暗主题');
-    tool('刷新', 'refresh', '重新读取 Book 目录');
+    tool('刷新列表', 'refresh', '重新读取 Book 目录');
+    tool('清空记录', 'reset', '清除已导入记录（不会删除书架中的书）');
     tool('关闭', 'close', '关闭');
     bar.appendChild(tools);
     panel.appendChild(bar);
 
     var body = make('div', 'ts-body');
 
-    var side = make('aside', 'ts-side');
-    var listTitle = make('div', 'ts-side-title', '书架');
-    side.appendChild(listTitle);
+    var side = make('div', 'ts-side');
+    side.appendChild(make('div', 'ts-side-title', 'Book 目录中的图书'));
     listEl = make('div', 'ts-list');
     side.appendChild(listEl);
-
-    chapterWrap = make('div', 'ts-chapter-wrap');
-    chapterWrap.hidden = true;
-    var chapterTitle = make('div', 'ts-side-title', '章节');
-    chapterWrap.appendChild(chapterTitle);
-    chapterEl = make('div', 'ts-chapters');
-    chapterWrap.appendChild(chapterEl);
-    side.appendChild(chapterWrap);
     body.appendChild(side);
 
-    readerEl = make('main', 'ts-reader');
-    tipsEl = make('div', 'ts-tips', '从左侧选择一本 TXT 开始阅读');
-    readerEl.appendChild(tipsEl);
-    contentEl = make('article', 'ts-content');
-    contentEl.hidden = true;
-    readerEl.appendChild(contentEl);
-    body.appendChild(readerEl);
+    var main = make('div', 'ts-main');
+    statusEl = make('div', 'ts-status', '说明：导入实际由原应用完成，EPUB 会调用 Readium 解析并生成封面，TXT 直接入库。');
+    main.appendChild(statusEl);
+    logEl = make('div', 'ts-log');
+    main.appendChild(logEl);
+    var bottom = make('div', 'ts-bottom');
+    importBtn = make('button', 'ts-primary', '导入未添加的图书');
+    importBtn.type = 'button';
+    importBtn.addEventListener('click', function () { importAll(false); });
+    bottom.appendChild(importBtn);
+    var forceBtn = make('button', 'ts-secondary', '重新导入全部');
+    forceBtn.type = 'button';
+    forceBtn.addEventListener('click', function () { importAll(true); });
+    bottom.appendChild(forceBtn);
+    main.appendChild(bottom);
+    body.appendChild(main);
 
     panel.appendChild(body);
     overlay.appendChild(panel);
@@ -223,18 +285,13 @@
       if (action === 'close') {
         overlay.hidden = true;
         fab.hidden = false;
-      } else if (action === 'back') {
-        showList();
       } else if (action === 'refresh') {
         loadFiles(true);
-      } else if (action === 'smaller' || action === 'bigger') {
-        var current = store(KEY.font) || 18;
-        var next = action === 'smaller' ? Math.max(12, current - 2) : Math.min(34, current + 2);
-        store(KEY.font, next);
-        applyPrefs();
-      } else if (action === 'theme') {
-        store(KEY.dark, !store(KEY.dark));
-        applyPrefs();
+      } else if (action === 'reset') {
+        state.added = {};
+        store(KEY.added, {});
+        renderList();
+        log('已清空导入记录。');
       }
     });
 
@@ -252,108 +309,7 @@
       }
     });
 
-    var timer;
-    readerEl.addEventListener('scroll', function () {
-      if (!state.active) return;
-      clearTimeout(timer);
-      timer = setTimeout(function () {
-        var max = readerEl.scrollHeight - readerEl.clientHeight;
-        var ratio = max > 0 ? readerEl.scrollTop / max : 0;
-        store(KEY.progress + state.active, ratio);
-      }, 300);
-    });
-
-    applyPrefs();
-  }
-
-  async function loadFiles(force) {
-    var fromManifest = [];
-    try {
-      var res = await fetch(CONFIG.manifest + '?t=' + Date.now(), { cache: 'no-store' });
-      if (res.ok) fromManifest = normalizeManifest(await res.json());
-    } catch (e) {}
-    var fromGithub = await loadFromGithub(force);
-    state.files = mergeFiles(fromManifest, fromGithub);
     renderList();
-  }
-
-  function renderList() {
-    listEl.textContent = '';
-    if (!state.files.length) {
-      var empty = make('div', 'ts-empty',
-        '没有找到 TXT 文件。请把 .txt 文件放入 Book 文件夹，并更新 Book/index.json（非 GitHub Pages 部署时需要）。');
-      listEl.appendChild(empty);
-      return;
-    }
-    state.files.forEach(function (file) {
-      var btn = make('button', 'ts-file', file.name);
-      btn.type = 'button';
-      if (file.name === state.active) btn.classList.add('is-active');
-      btn.addEventListener('click', function () { openFile(file.name); });
-      listEl.appendChild(btn);
-    });
-  }
-
-  function showList() {
-    state.view = 'list';
-    state.active = null;
-    titleEl.textContent = 'TXT 书架';
-    chapterWrap.hidden = true;
-    tipsEl.hidden = false;
-    contentEl.hidden = true;
-    contentEl.textContent = '';
-    renderList();
-  }
-
-  async function openFile(name) {
-    titleEl.textContent = name;
-    tipsEl.textContent = '正在读取 ' + name + ' …';
-    tipsEl.hidden = false;
-    contentEl.hidden = true;
-    contentEl.textContent = '';
-    chapterEl.textContent = '';
-    chapterWrap.hidden = true;
-    state.active = name;
-
-    try {
-      var text = await decodeTxt(CONFIG.dir + '/' + tidy(name));
-      state.chapters = findChapters(text);
-      contentEl.textContent = text;
-      contentEl.hidden = false;
-      tipsEl.hidden = true;
-      renderChapters();
-
-      var saved = store(KEY.progress + name) || 0;
-      requestAnimationFrame(function () {
-        var max = readerEl.scrollHeight - readerEl.clientHeight;
-        readerEl.scrollTop = max * saved;
-      });
-      renderList();
-    } catch (err) {
-      tipsEl.textContent = '读取失败：' + err.message;
-    }
-  }
-
-  function renderChapters() {
-    chapterEl.textContent = '';
-    state.chapters.forEach(function (chapter) {
-      var btn = make('button', 'ts-chapter', chapter.title);
-      btn.type = 'button';
-      btn.addEventListener('click', function () { jumpTo(chapter.offset); });
-      chapterEl.appendChild(btn);
-    });
-    chapterWrap.hidden = state.chapters.length === 0;
-  }
-
-  function jumpTo(offset) {
-    var node = contentEl.firstChild;
-    if (!node || node.nodeType !== 3) return;
-    var range = document.createRange();
-    range.setStart(node, Math.min(offset, node.length));
-    range.collapse(true);
-    var rect = range.getBoundingClientRect();
-    var box = readerEl.getBoundingClientRect();
-    readerEl.scrollTop += rect.top - box.top - 48;
   }
 
   function init() {
